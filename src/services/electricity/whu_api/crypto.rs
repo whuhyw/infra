@@ -2,12 +2,12 @@ use gm_sm2::key::{Sm2Model, Sm2PublicKey};
 
 use crate::{Error, Result};
 
-pub(crate) struct Sm2CryptoService {
+pub struct Sm2CryptoService {
     public_key: Sm2PublicKey,
 }
 
 impl Sm2CryptoService {
-    pub(crate) fn new(public_key_hex: &str) -> Result<Self> {
+    pub fn new(public_key_hex: &str) -> Result<Self> {
         let bytes =
             hex::decode(public_key_hex).map_err(|error| Error::PublicKey(error.to_string()))?;
         let public_key =
@@ -15,7 +15,7 @@ impl Sm2CryptoService {
         Ok(Self { public_key })
     }
 
-    pub(crate) fn encrypt(&self, plaintext: &str) -> Result<String> {
+    pub fn encrypt(&self, plaintext: &str) -> Result<String> {
         let ciphertext = self
             .public_key
             .encrypt(plaintext.as_bytes(), false, Sm2Model::C1C3C2)

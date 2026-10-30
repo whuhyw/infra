@@ -33,10 +33,9 @@
 12. As a QQ bot 维护者, I want to 调用日用量查询 API, so that 我可以展示每日用电信息
 13. As a QQ bot 维护者, I want to 调用趋势区间查询 API, so that 我可以绘制三合一趋势图
 14. As a QQ bot 维护者, I want to 调用刷新 API, so that 用户可以手动触发数据更新
-15. As a 系统管理员, I want to 配置查询限频间隔, so that 我可以控制对 WhuApi 的调用压力
-16. As a 系统管理员, I want to 配置刷新限频间隔或关闭刷新功能, so that 我可以防止滥用
-17. As a 系统管理员, I want to 查看定时任务的运行状态, so that 我可以确认数据是否正常更新
-18. As a 系统管理员, I want to 通过 systemd 管理树莓派上的服务, so that 服务可以开机启动并自动重启
+15. As a 系统管理员, I want to 配置手动刷新限频间隔或关闭刷新功能, so that 我可以避免手动刷新过度调用 WhuApi
+16. As a 系统管理员, I want to 查看定时任务的运行状态, so that 我可以确认数据是否正常更新
+17. As a 系统管理员, I want to 通过 systemd 管理树莓派上的服务, so that 服务可以开机启动并自动重启
 
 ## Implementation Decisions
 
@@ -50,10 +49,10 @@
 ### 模块划分
 
 - **HTTP handlers**：提供地理信息、余额、日用量、趋势、订阅、回填状态、刷新和健康检查端点
-- **WHU integration**：复用 Rust 版 `WhuApiService` / `RoomService`，通过 SM2 + JWT 访问上游
+- **WHU integration**：通过统一的 Rust `whu_api::WhuApi` 接口访问上游，SM2、JWT 和原始协议 DTO 封装在私有子模块
 - **Background tasks**：后台异步回填；Asia/Shanghai 每日 02:00 增量更新
 - **Persistence**：sqlx `Store`，维护订阅、日用量、余额和回填任务表
-- **Rate limiting**：按房间与查询类型记录进程内限频状态
+- **Rate limiting**：仅对会调用 WhuApi 的手动刷新按房间限频；普通数据库查询不限频
 
 ### 数据模型
 
@@ -89,11 +88,11 @@
 
 ### API 端点
 
-| 方法 | 路径 | 说明 | 限频 |
+| 方法 | 路径 | 说明 | 请求限频 |
 |------|------|------|------|
-| GET | `/api/rooms/{roomId}/balance` | 查询当前余额 | 1次/1h/房间 |
-| GET | `/api/rooms/{roomId}/daily-usage?date=yyyy-MM-dd` | 查询某日用量 | 1次/1h/房间 |
-| GET | `/api/rooms/{roomId}/trend?startDate=yyyy-MM-dd&endDate=yyyy-MM-dd` | 区间趋势（用电量+金额+余额） | 1次/1h/房间 |
+| GET | `/api/rooms/{roomId}/balance` | 查询当前余额 | 无（只读数据库） |
+| GET | `/api/rooms/{roomId}/daily-usage?date=yyyy-MM-dd` | 查询某日用量 | 无（只读数据库） |
+| GET | `/api/rooms/{roomId}/trend?startDate=yyyy-MM-dd&endDate=yyyy-MM-dd` | 区间趋势（用电量+金额+余额） | 无（只读数据库） |
 | POST | `/api/rooms` | 订阅房间（body: `{roomId}`） | 无限制 |
 | GET | `/api/rooms/{roomId}/backfill` | 查询订阅历史回填状态 | 无限制 |
 | POST | `/api/rooms/{roomId}/refresh` | 手动刷新数据 | 1次/30min/房间，可关闭 |
@@ -117,9 +116,8 @@
 
 ### 速率限制
 
-- 查询限频：1 小时内同一房间 + 同类型查询最多 1 次
-- 刷新限频：30 分钟内同一房间最多 1 次
-- 从环境变量读取配置，非硬编码
+- 普通查询只读本地数据库，不限频
+- 手动刷新：默认 30 分钟内同一房间最多 1 次，可配置间隔或关闭
 
 ## Testing Decisions
 
@@ -135,7 +133,7 @@
 - 订阅房间 → 验证持久化任务已创建并返回 `202 Accepted`
 - 回填状态查询 → 验证状态转换和失败信息可见
 - 查询余额（DB 有数据）→ 验证返回正确的余额
-- 查询余额（DB 无数据）→ 验证返回 404 / 空数据
+- 普通查询连续请求 → 验证均可正常读取数据库
 - 查询趋势区间 → 验证返回三个数组（用电量、金额、余额）
 - 刷新房间 → 验证调用了 WhuApi 并写入了 DB
 - 超出限频 → 验证返回 429 Too Many Requests

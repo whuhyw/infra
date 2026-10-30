@@ -3,11 +3,10 @@ use std::{env, str::FromStr, time::Duration};
 use crate::WhuApiOptions;
 
 #[derive(Clone)]
-pub(crate) struct AppConfig {
+pub struct AppConfig {
     pub bind_address: String,
     pub database_url: String,
     pub whu: WhuApiOptions,
-    pub query_interval: Duration,
     pub refresh_interval: Duration,
     pub refresh_enabled: bool,
     pub scheduled_time: (u32, u32),
@@ -17,7 +16,7 @@ pub(crate) struct AppConfig {
 }
 
 impl AppConfig {
-    pub(crate) fn from_env() -> Self {
+    pub fn from_env() -> Self {
         let defaults = WhuApiOptions::default();
         Self {
             bind_address: value("BIND_ADDRESS", "0.0.0.0:5051"),
@@ -29,7 +28,6 @@ impl AppConfig {
                 sys_id: value("WhuApi__SysId", &defaults.sys_id),
                 sm2_public_key: value("WhuApi__Sm2PublicKey", &defaults.sm2_public_key),
             },
-            query_interval: duration("RateLimiting__QueryInterval", Duration::from_secs(3600)),
             refresh_interval: duration("RateLimiting__RefreshInterval", Duration::from_secs(1800)),
             refresh_enabled: value("RateLimiting__RefreshEnabled", "true") == "true",
             scheduled_time: parse_time(&value("ScheduledTask__RunTime", "02:00")),

@@ -1,66 +1,45 @@
 mod api;
-mod client;
+mod application;
 mod config;
-mod crypto;
+mod dto;
 mod error;
-mod models;
+mod model;
 mod ports;
-mod room_service;
 mod scheduler;
 mod store;
-mod token;
-mod transport;
-mod whu_service;
+pub mod whu_api;
 
-pub use client::WhuApiClient;
 pub use error::{Error, Result};
-pub use models::{
+pub use model::{
     ArchitectureSummary, AreaSummary, DayUsageItem, ReserveInfo, RoomMeterInfo, RoomSummary,
 };
-pub use room_service::RoomService;
-pub use whu_service::WhuApiService;
+pub use whu_api::{WhuApi, WhuApiOptions};
 
-/// Configuration for the WHU electricity API client.
-#[derive(Clone, Debug)]
-pub struct WhuApiOptions {
-    pub base_url: String,
-    pub account_id: String,
-    pub account_pass: String,
-    pub sys_id: String,
-    pub sm2_public_key: String,
-}
-
-impl Default for WhuApiOptions {
-    fn default() -> Self {
-        Self {
-            base_url: "http://zwhqbsd.whu.edu.cn/ICBS_V2_Server".into(),
-            account_id: "ph".into(),
-            account_pass: "phAPI".into(),
-            sys_id: "1".into(),
-            sm2_public_key: "04b238b7d42c87a25e1a4eaddca81e8f33fd95773ccd471408e4195db62aa4085f6e0a3b695cad8d60acece1af348f534b7f72d312f2966b144248c9c590c930fc".into(),
-        }
-    }
-}
-
-pub(crate) async fn run() -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::sync::Arc;
+pub async fn run() -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::{future::IntoFuture, sync::Arc};
     use tokio::net::TcpListener;
 
     let config = config::AppConfig::from_env();
     let store = store::Store::connect(&config.database_url).await?;
-    let client = WhuApiClient::new(config.whu.clone())?;
-    let whu = WhuApiService::new(client.clone());
-    let rooms = RoomService::new(client);
-    let state = api::AppState::new(store, Arc::new(whu), Arc::new(rooms), config.clone());
-
-    api::restart_pending_backfills(state.clone()).await;
-    tokio::spawn(scheduler::run(state.clone()));
-
+    let whu = Arc::new(WhuApi::new(config.whu.clone())?);
+    let state = application::Electricity::new(store, whu.clone(), whu, config.clone());
     let listener = TcpListener::bind(&config.bind_address).await?;
+    let (stop, receive) = tokio::sync::watch::channel(false);
+    let mut background = tokio::spawn(scheduler::run(state.clone(), receive));
     tracing::info!(address = %config.bind_address, "Infrastructure service listening");
-    axum::serve(listener, api::router(state))
+    let server = axum::serve(listener, api::router(state))
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .into_future();
+    let result = tokio::select! {
+        result = server => result,
+        result = &mut background => {
+            result?;
+            return Err("background worker stopped unexpectedly".into());
+        }
+    };
+    let _ = stop.send(true);
+    background.await?;
+    result?;
     Ok(())
 }
 

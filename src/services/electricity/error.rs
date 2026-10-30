@@ -4,6 +4,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("该房间尚未订阅")]
+    NotSubscribed,
+    #[error("该房间已订阅")]
+    AlreadySubscribed,
+    #[error("刷新功能已关闭")]
+    RefreshDisabled,
+    #[error("刷新过于频繁，请稍后重试")]
+    RefreshLimited,
+    #[error("仅失败的回填任务可以重试")]
+    BackfillNotRetryable,
     #[error("HTTP request failed")]
     Http(#[source] reqwest::Error),
     #[error("invalid URL: {0}")]

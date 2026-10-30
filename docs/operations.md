@@ -34,13 +34,12 @@ sudo journalctl -u infra-service -f
 | `DATABASE_URL` | sqlx SQLite 连接 URL | `sqlite://electricity.db` |
 | `WhuApi__AccountId` | WHU API 登录账号 | `ph` |
 | `WhuApi__AccountPass` | WHU API 登录密码 | `phAPI` |
-| `RateLimiting__QueryInterval` | 查询限频间隔 | `01:00:00` |
-| `RateLimiting__RefreshInterval` | 刷新限频间隔 | `00:30:00` |
+| `RateLimiting__RefreshInterval` | 手动刷新限频间隔（按房间） | `00:30:00` |
 | `RateLimiting__RefreshEnabled` | 是否启用刷新 | `true` |
 | `ScheduledTask__RunTime` | 定时任务执行时间 | `02:00` |
-| `ScheduledTask__RetryInterval` | 失败重试间隔 | `00:15:00` |
+| `ScheduledTask__RetryInterval` | 每日采集和回填失败重试间隔（至少 1 秒） | `00:15:00` |
 | `ScheduledTask__MaxConcurrent` | 最大并发房间数 | `5` |
-| `Backfill__ChunkSizeDays` | 每个历史回填请求的日期跨度 | `100` |
+| `Backfill__ChunkSizeDays` | 回填及补采分块日期跨度，运行时限制为 1–3660 天 | `100` |
 
 ## 数据持久化
 
@@ -52,6 +51,9 @@ sudo journalctl -u infra-service -f
   ```
 - 服务启动时自动执行 `migrations/` 中的 sqlx migrations
 - SQLite 使用 WAL 模式；当前部署模型要求单实例
+- `0002_sync_progress.sql` 保留旧用量与余额，将旧 `backfill_jobs` 迁入 `room_sync_state` 并删除旧表；完成状态保留，旧的未完成回填因无历史游标而从昨天重查，建议升级前备份并留意首次补采请求量
+- 重试等待只保存在内存，进程重启后未完成操作允许立即尝试，数据库进度不丢失
+- 失败回填会自动重试，也可 `POST /api/rooms/{roomId}/backfill` 立即重排；任务状态中的错误提示不包含内部诊断，详细原因看日志
 
 ## 监控
 
@@ -62,7 +64,7 @@ sudo journalctl -u infra-service -f
 - 关键日志事件：
   - 定时任务开始/结束（含处理房间数）
   - 单个房间更新成功/失败
-  - 限频触发警告
+  - 手动刷新限频触发警告
   - WhuApi 调用异常
 
 ### 健康检查

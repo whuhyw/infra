@@ -2,9 +2,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 
-use super::models::WhuApiResponse;
+use super::WhuApiOptions;
+use super::dto::WhuApiResponse;
 use super::{token::TokenService, transport::WhuApiTransport};
-use crate::{Error, Result, WhuApiOptions};
+use crate::{Error, Result};
 
 #[derive(Clone)]
 pub struct WhuApiClient {
@@ -22,11 +23,24 @@ impl WhuApiClient {
         })
     }
 
-    pub(crate) async fn get_data<T: DeserializeOwned, Q: Serialize>(
+    pub async fn get_data<T: DeserializeOwned, Q: Serialize>(
         &self,
         path: &str,
         query: Option<&Q>,
     ) -> Result<T> {
+        self.get_data_or_null(path, query)
+            .await?
+            .ok_or_else(|| Error::Api {
+                path: path.to_owned(),
+                message: "empty response data".into(),
+            })
+    }
+
+    pub async fn get_data_or_null<T: DeserializeOwned, Q: Serialize>(
+        &self,
+        path: &str,
+        query: Option<&Q>,
+    ) -> Result<Option<T>> {
         let token = self.token_service.get_access_token().await?;
         let wrapper: WhuApiResponse<T> = self.transport.get(path, query, &token).await?;
         if wrapper.code != 0 {
@@ -35,19 +49,6 @@ impl WhuApiClient {
                 message: wrapper.message,
             });
         }
-        wrapper.data.ok_or_else(|| Error::Api {
-            path: path.to_owned(),
-            message: "empty response data".into(),
-        })
-    }
-
-    pub(crate) async fn get_data_or_null<T: DeserializeOwned, Q: Serialize>(
-        &self,
-        path: &str,
-        query: Option<&Q>,
-    ) -> Result<Option<T>> {
-        let token = self.token_service.get_access_token().await?;
-        let wrapper: WhuApiResponse<T> = self.transport.get(path, query, &token).await?;
         Ok(wrapper.data)
     }
 }

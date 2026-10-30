@@ -1,1 +1,1 @@
-pub(crate) mod electricity;
+pub mod electricity;

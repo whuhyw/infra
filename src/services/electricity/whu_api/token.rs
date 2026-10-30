@@ -1,28 +1,21 @@
 use chrono::Utc;
 use md5::{Digest, Md5};
-use serde::Serialize;
 use tokio::sync::Mutex;
 
-use super::models::{SignInData, WhuApiResponse};
-use crate::{Error, Result, WhuApiOptions};
+use super::{
+    WhuApiOptions,
+    dto::{SignInData, SignInQuery, WhuApiResponse},
+};
+use crate::{Error, Result};
 
 use super::{crypto::Sm2CryptoService, transport::WhuApiTransport};
-
-#[derive(Serialize)]
-struct SignInQuery<'a> {
-    p1: &'a str,
-    p2: &'a str,
-    p3: &'a str,
-    t: i64,
-    s: String,
-}
 
 struct TokenState {
     access_token: Option<String>,
     expires_at: i64,
 }
 
-pub(crate) struct TokenService {
+pub struct TokenService {
     options: WhuApiOptions,
     crypto: Sm2CryptoService,
     transport: WhuApiTransport,
@@ -30,7 +23,7 @@ pub(crate) struct TokenService {
 }
 
 impl TokenService {
-    pub(crate) fn new(options: WhuApiOptions, transport: WhuApiTransport) -> Result<Self> {
+    pub fn new(options: WhuApiOptions, transport: WhuApiTransport) -> Result<Self> {
         let crypto = Sm2CryptoService::new(&options.sm2_public_key)?;
         Ok(Self {
             options,
@@ -43,7 +36,7 @@ impl TokenService {
         })
     }
 
-    pub(crate) async fn get_access_token(&self) -> Result<String> {
+    pub async fn get_access_token(&self) -> Result<String> {
         let mut state = self.state.lock().await;
         let now = Utc::now().timestamp();
         if let Some(token) = &state.access_token

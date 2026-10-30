@@ -1,50 +1,107 @@
-use chrono::{Duration as ChronoDuration, NaiveTime, TimeZone, Utc};
+use std::time::Duration;
+
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Asia::Shanghai;
 use futures::{StreamExt, stream};
-use tokio::time;
+use tokio::{sync::watch, time};
 
-use super::{api::AppState, models::parse_api_date, store::Subscription};
+use super::application::Electricity;
 
-pub(crate) async fn run(state: AppState) {
+// This worker owns all background futures. Cancelling a round drops in-flight
+// requests/transactions; committed chunks remain resumable in SQLite.
+pub async fn run(state: Electricity, mut stop: watch::Receiver<bool>) {
     loop {
-        let wait =
-            duration_until_next_run(state.config.scheduled_time.0, state.config.scheduled_time.1);
-        tracing::info!(
-            wait_seconds = wait.as_secs(),
-            "next scheduled update is pending"
+        if *stop.borrow() {
+            return;
+        }
+        let more = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            more = run_round(&state, Utc::now()) => more,
+        };
+        if more {
+            continue;
+        }
+        let mut wait = duration_until_next_run(
+            Utc::now(),
+            state.config.scheduled_time.0,
+            state.config.scheduled_time.1,
         );
-        time::sleep(wait).await;
-        let run_started = Utc::now().to_rfc3339();
-        *state.last_scheduled_run.write().await = Some(run_started);
-        match state.store.subscriptions().await {
-            Ok(subscriptions) => {
-                let concurrency = state.config.max_concurrent.max(1);
-                tracing::info!(
-                    rooms = subscriptions.len(),
-                    concurrency,
-                    "scheduled update started"
-                );
-                stream::iter(subscriptions)
-                    .for_each_concurrent(concurrency, |subscription| {
-                        update_until_success(state.clone(), subscription)
-                    })
-                    .await;
-                tracing::info!("scheduled update completed");
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to list subscriptions for scheduled update")
-            }
+        // Polling is also a fallback if a status/checkpoint write failed.
+        wait = wait.min(state.config.retry_interval.max(Duration::from_secs(1)));
+        if let Some(retry) = state.next_retry_delay().await {
+            wait = wait.min(retry);
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            _ = state.wake.notified() => {},
+            _ = time::sleep(wait.max(Duration::from_millis(50))) => {},
         }
     }
 }
 
-fn duration_until_next_run(hour: u32, minute: u32) -> std::time::Duration {
-    let now = Utc::now();
+pub async fn run_round(state: &Electricity, now: DateTime<Utc>) -> bool {
+    let date = now.with_timezone(&Shanghai).date_naive();
+    let due_date = due_date(now, state.config.scheduled_time);
+    let concurrency = state.config.max_concurrent.max(1);
+    let mut more = false;
+    match state.store.subscriptions().await {
+        Ok(subscriptions) => {
+            let results = stream::iter(subscriptions)
+                .map(|room| async move {
+                    match state.collect(&room.room_id, date, due_date).await {
+                        Ok(more) => more,
+                        Err(error) => {
+                            tracing::error!(room_id = %room.room_id, %error, "scheduled collection failed; retry queued");
+                            false
+                        }
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect::<Vec<_>>()
+                .await;
+            more |= results.into_iter().any(|more| more);
+        }
+        Err(error) => tracing::error!(%error, "failed to list subscriptions"),
+    }
+    match state.store.pending_backfills().await {
+        Ok(jobs) => {
+            let results = stream::iter(jobs)
+                .map(|job| async move {
+                    match state.backfill(&job.room_id).await {
+                        Ok(more) => more,
+                        Err(error) => {
+                            tracing::error!(room_id = %job.room_id, %error, "backfill failed; retry queued");
+                            false
+                        }
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect::<Vec<_>>()
+                .await;
+            more |= results.into_iter().any(|more| more);
+        }
+        Err(error) => tracing::error!(%error, "failed to list backfills"),
+    }
+    more
+}
+
+fn due_date(now: DateTime<Utc>, scheduled_time: (u32, u32)) -> NaiveDate {
+    let local = now.with_timezone(&Shanghai);
+    let run_time =
+        NaiveTime::from_hms_opt(scheduled_time.0, scheduled_time.1, 0).unwrap_or(NaiveTime::MIN);
+    if local.time() < run_time {
+        return local.date_naive() - ChronoDuration::days(1);
+    }
+    local.date_naive()
+}
+
+fn duration_until_next_run(now: DateTime<Utc>, hour: u32, minute: u32) -> Duration {
     let local = now.with_timezone(&Shanghai);
     let run_time = NaiveTime::from_hms_opt(hour, minute, 0).unwrap_or(NaiveTime::MIN);
     let mut next_date = local.date_naive();
-    let candidate = next_date.and_time(run_time);
-    if candidate <= local.naive_local() {
+    if next_date.and_time(run_time) <= local.naive_local() {
         next_date += ChronoDuration::days(1);
     }
     let next = Shanghai
@@ -55,64 +112,25 @@ fn duration_until_next_run(hour: u32, minute: u32) -> std::time::Duration {
     (next - now).to_std().unwrap_or_default()
 }
 
-async fn update_until_success(state: AppState, subscription: Subscription) {
-    let yesterday = super::api::scheduled_today()
-        .pred_opt()
-        .unwrap_or_else(super::api::scheduled_today);
-    loop {
-        let result = async {
-            let usage = state
-                .whu
-                .get_meter_day_value(&subscription.meter_id, yesterday, yesterday)
-                .await?;
-            for item in usage {
-                let date = parse_api_date(&item.date).ok_or_else(|| {
-                    crate::Error::InvalidData("WHU returned an invalid usage date".into())
-                })?;
-                state
-                    .store
-                    .upsert_usage(
-                        &subscription.room_id,
-                        &date.to_string(),
-                        item.usage,
-                        item.cost,
-                    )
-                    .await?;
-            }
-            let reserve = state.whu.get_reserve(&subscription.meter_id).await?;
-            state
-                .store
-                .upsert_balance(
-                    &subscription.room_id,
-                    &super::api::scheduled_today().to_string(),
-                    reserve.balance,
-                )
-                .await?;
-            crate::Result::Ok(())
-        }
-        .await;
-
-        match result {
-            Ok(()) => {
-                tracing::info!(room_id = %subscription.room_id, "scheduled room update succeeded");
-                return;
-            }
-            Err(error) => {
-                tracing::error!(room_id = %subscription.room_id, %error, "scheduled room update failed; retrying");
-                time::sleep(state.config.retry_interval).await;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::duration_until_next_run;
+    use super::*;
 
     #[test]
-    fn next_run_is_within_one_day() {
-        let duration = duration_until_next_run(2, 0);
-        assert!(!duration.is_zero());
-        assert!(duration.as_secs() <= 24 * 60 * 60);
+    fn scheduled_date_and_next_run_obey_shanghai_time() {
+        let before = DateTime::parse_from_rfc3339("2026-07-28T01:59:59+08:00")
+            .unwrap()
+            .to_utc();
+        let at = before + ChronoDuration::seconds(1);
+        assert_eq!(due_date(before, (2, 0)).to_string(), "2026-07-27");
+        assert_eq!(due_date(at, (2, 0)).to_string(), "2026-07-28");
+        assert_eq!(
+            duration_until_next_run(before, 2, 0),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            duration_until_next_run(at, 2, 0),
+            Duration::from_secs(86400)
+        );
     }
 }

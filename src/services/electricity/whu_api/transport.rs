@@ -1,17 +1,20 @@
 use reqwest::{Client, Url};
 use serde::Serialize;
 
-use crate::{Result, WhuApiOptions};
+use super::WhuApiOptions;
+use crate::Result;
 
 #[derive(Clone)]
-pub(crate) struct WhuApiTransport {
+pub struct WhuApiTransport {
     base_url: String,
     client: Client,
 }
 
 impl WhuApiTransport {
-    pub(crate) fn new(options: &WhuApiOptions) -> Result<Self> {
+    pub fn new(options: &WhuApiOptions) -> Result<Self> {
         let client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
             .build()?;
         Ok(Self {
@@ -20,11 +23,11 @@ impl WhuApiTransport {
         })
     }
 
-    pub(crate) fn url(&self, path: &str) -> Result<Url> {
+    pub fn url(&self, path: &str) -> Result<Url> {
         Ok(Url::parse(&format!("{}{}", self.base_url, path))?)
     }
 
-    pub(crate) async fn get_raw<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T> {
+    pub async fn get_raw<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T> {
         Ok(self
             .client
             .get(url)
@@ -42,7 +45,7 @@ impl WhuApiTransport {
             .await?)
     }
 
-    pub(crate) async fn get<T: serde::de::DeserializeOwned, Q: Serialize>(
+    pub async fn get<T: serde::de::DeserializeOwned, Q: Serialize>(
         &self,
         path: &str,
         query: Option<&Q>,

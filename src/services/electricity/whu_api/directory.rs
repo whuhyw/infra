@@ -1,24 +1,14 @@
-use serde::Serialize;
-
-use super::client::WhuApiClient;
-use super::models::{
-    ArchitectureData, ArchitectureSummary, AreaData, AreaSummary, RoomListData, RoomSummary,
+use super::{
+    ArchitectureSummary, AreaSummary, RoomSummary, WhuApi,
+    dto::{ArchitectureData, AreaData, AreaQuery, RoomListData, RoomQuery},
 };
-use crate::Result;
+use crate::{Error, Result};
 
-pub struct RoomService {
-    client: WhuApiClient,
-}
-
-impl RoomService {
-    pub fn new(client: WhuApiClient) -> Self {
-        Self { client }
-    }
-
+impl WhuApi {
     pub async fn get_areas(&self) -> Result<Vec<AreaSummary>> {
         let response: Option<AreaData> = self
             .client
-            .get_data_or_null::<AreaData, EmptyQuery>("/v3/XINTF/GetAreaInfo", None)
+            .get_data_or_null::<AreaData, ()>("/v3/XINTF/GetAreaInfo", None)
             .await?;
         Ok(response
             .map(|data| {
@@ -41,8 +31,10 @@ impl RoomService {
                 Some(&AreaQuery { area_id }),
             )
             .await?;
+        if response.as_ref().is_some_and(|data| data.result != 0) {
+            return Err(Error::InvalidData("WHU building query failed".into()));
+        }
         Ok(response
-            .filter(|data| data.result == 0)
             .map(|data| {
                 data.architectures
                     .into_iter()
@@ -76,19 +68,4 @@ impl RoomService {
             })
             .unwrap_or_default())
     }
-}
-
-#[derive(Serialize)]
-struct EmptyQuery {}
-#[derive(Serialize)]
-struct AreaQuery<'a> {
-    #[serde(rename = "AreaID")]
-    area_id: &'a str,
-}
-#[derive(Serialize)]
-struct RoomQuery<'a> {
-    #[serde(rename = "ArchitectureID")]
-    building_id: &'a str,
-    #[serde(rename = "Floor")]
-    floor: i32,
 }
