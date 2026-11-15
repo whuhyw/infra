@@ -23,7 +23,7 @@ async fn public_interface_returns_typed_values_and_clones_share_authentication()
             Json(json!({"Code": 0, "Data": {"areaInfoList": [{"AreaID": "001", "AreaName": "area"}]}}))
         }))
         .route("/v3/XINTF/GetMeterDayValue", get(|| async {
-            Json(json!({"Code": 0, "Data": {"DayValues": [{"curDayTime": "2026/07/28", "dayValue": "1.5", "dayUseMeony": "0.9"}]}}))
+            Json(json!({"Code": 0, "Data": {"Result": 0, "Code": "200", "DayValues": [{"curDayTime": "2026/07/28", "dayValue": "1.5", "dayUseMeony": "0.9"}]}}))
         }))
         .with_state(sign_ins.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

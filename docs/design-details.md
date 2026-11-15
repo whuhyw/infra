@@ -45,6 +45,7 @@ graph TB
      - `chunkStart = chunkEnd - 99 days`（每块 100 天）
      - 调用 `GetMeterDayValue(meterId, chunkStart, chunkEnd)` 批量拉取
      - 返回空 → 已穷尽历史数据，查询余额并原子提交余额与 `completed` 状态
+     - WHU 的明确无数据响应使用 `DayValues=null`、`Result=1`、内层 `Code="200"` 和提示“暂无该表具的日用量信息”；adapter 仅将这一已确认的响应转换为空集合，其他业务错误或畸形响应仍报错
      - 非空 → 以 `(RoomId, Date)` 唯一键 upsert，并在同一事务保存 `chunkEnd = 返回记录最早日期 - 1 day`，不假设上游返回整个范围
      - 失败 → 数据库保存安全提示，内存记录下次重试时间；重启不丢失已提交分块，但允许立即重试
 6. 客户端通过 `GET /api/rooms/{roomId}/backfill` 查询任务状态

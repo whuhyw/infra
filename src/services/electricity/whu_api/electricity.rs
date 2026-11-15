@@ -64,8 +64,26 @@ impl WhuApi {
             .client
             .get_data("/v3/XINTF/GetMeterDayValue", Some(&query))
             .await?;
+        // Verified WHU response at the end of available history. Other nulls
+        // and business failures must remain errors, not silently end backfill.
+        if response.result == 1
+            && response.code == "200"
+            && response.message.trim() == "暂无该表具的日用量信息"
+            && response.day_values.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        if response.result != 0 || response.code != "200" {
+            return Err(Error::Api {
+                path: "/v3/XINTF/GetMeterDayValue".into(),
+                message: response.message,
+            });
+        }
         response
             .day_values
+            .ok_or_else(|| {
+                Error::InvalidData("missing daily usage values in successful response".into())
+            })?
             .into_iter()
             .map(|item| {
                 Ok(DayUsageItem {
@@ -104,6 +122,57 @@ mod tests {
         .unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn explicit_no_history_response_returns_an_empty_collection() {
+        let app = Router::new().route(
+            "/v3/XINTF/GetMeterDayValue",
+            get(|| async {
+                Json(json!({"Code": 0, "Data": {
+                    "Result": 1, "Code": "200", "Msg": "暂无该表具的日用量信息", "DayValues": null
+                }}))
+            }),
+        );
+        let (whu, server) = mock_client(app).await;
+        let date = NaiveDate::from_ymd_opt(2026, 2, 26).unwrap();
+        let result = whu.get_meter_day_value("meter", date, date).await;
+        server.abort();
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unrelated_business_errors_and_malformed_nulls_do_not_end_history() {
+        use std::sync::{Arc, Mutex};
+
+        let response = Arc::new(Mutex::new(json!({})));
+        let payload = response.clone();
+        let app = Router::new().route(
+            "/v3/XINTF/GetMeterDayValue",
+            get(move || {
+                let payload = payload.clone();
+                async move { Json(payload.lock().unwrap().clone()) }
+            }),
+        );
+        let (whu, server) = mock_client(app).await;
+        let date = NaiveDate::from_ymd_opt(2026, 2, 26).unwrap();
+        for invalid in [
+            json!({"Code": 0, "Data": {"Result": 1, "Code": "200", "Msg": "请求过于频繁", "DayValues": null}}),
+            json!({"Code": 0, "Data": {"Result": 0, "Code": "200", "DayValues": null}}),
+            json!({"Code": 0, "Data": {"Result": 2, "Code": "200", "Msg": "暂无该表具的日用量信息", "DayValues": null}}),
+            json!({"Code": 0, "Data": {"Result": 1, "Code": "500", "Msg": "暂无该表具的日用量信息", "DayValues": null}}),
+            json!({"Code": 0, "Data": {"Result": 1, "Code": "200", "Msg": "暂无该表具的日用量信息"}}),
+            json!({"Code": 0, "Data": {"Result": 1, "Code": "200", "Msg": "暂无该表具的日用量信息", "DayValues": [{"curDayTime": "2026-02-26", "dayValue": "1.5", "dayUseMeony": "0.9"}]}}),
+            json!({"Code": 1, "Data": {"Result": 1, "Code": "200", "Msg": "暂无该表具的日用量信息", "DayValues": null}}),
+            json!({"Code": 0, "Data": null}),
+        ] {
+            *response.lock().unwrap() = invalid.clone();
+            assert!(
+                whu.get_meter_day_value("meter", date, date).await.is_err(),
+                "must reject {invalid}"
+            );
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -147,9 +216,11 @@ mod tests {
     async fn usage_dates_and_numbers_are_validated_inside_the_adapter() {
         use std::sync::{Arc, Mutex};
 
-        let data = Arc::new(Mutex::new(json!({"DayValues": [{
-            "curDayTime": "2026/07/28 00:00:00", "dayValue": "1.5", "dayUseMeony": "0.9"
-        }]})));
+        let data = Arc::new(Mutex::new(
+            json!({"Result": 0, "Code": "200", "DayValues": [{
+                "curDayTime": "2026/07/28 00:00:00", "dayValue": "1.5", "dayUseMeony": "0.9"
+            }]}),
+        ));
         let response = data.clone();
         let app = Router::new().route(
             "/v3/XINTF/GetMeterDayValue",
@@ -165,15 +236,15 @@ mod tests {
         assert_eq!(values[0].date, date);
         assert_eq!(values[0].usage, 1.5);
         for invalid in [
-            json!({"DayValues": [{"curDayTime": "2026-07-28", "dayValue": "NaN", "dayUseMeony": "0.9"}]}),
-            json!({"DayValues": [{"curDayTime": "2026-07-29", "dayValue": "1.5", "dayUseMeony": "0.9"}]}),
-            json!({"DayValues": [{"curDayTime": "broken", "dayValue": "1.5", "dayUseMeony": "0.9"}]}),
+            json!({"Result": 0, "Code": "200", "DayValues": [{"curDayTime": "2026-07-28", "dayValue": "NaN", "dayUseMeony": "0.9"}]}),
+            json!({"Result": 0, "Code": "200", "DayValues": [{"curDayTime": "2026-07-29", "dayValue": "1.5", "dayUseMeony": "0.9"}]}),
+            json!({"Result": 0, "Code": "200", "DayValues": [{"curDayTime": "broken", "dayValue": "1.5", "dayUseMeony": "0.9"}]}),
             json!({}),
         ] {
             *data.lock().unwrap() = invalid;
             assert!(whu.get_meter_day_value("meter", date, date).await.is_err());
         }
-        *data.lock().unwrap() = json!({"DayValues": []});
+        *data.lock().unwrap() = json!({"Result": 0, "Code": "200", "DayValues": []});
         assert!(
             whu.get_meter_day_value("meter", date, date)
                 .await

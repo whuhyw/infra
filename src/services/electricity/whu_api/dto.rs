@@ -63,8 +63,16 @@ pub struct ReserveData {
 
 #[derive(Debug, Deserialize)]
 pub struct DayUsageData {
-    #[serde(rename = "DayValues")]
-    pub day_values: Vec<DayValueRaw>,
+    // The field must be present, but WHU uses null for its explicit no-data
+    // business response. Do not treat a missing field as an empty collection.
+    #[serde(rename = "DayValues", deserialize_with = "Option::deserialize")]
+    pub day_values: Option<Vec<DayValueRaw>>,
+    #[serde(rename = "Result")]
+    pub result: i32,
+    #[serde(rename = "Code")]
+    pub code: String,
+    #[serde(rename = "Msg", alias = "Mess", default)]
+    pub message: String,
 }
 
 #[derive(Debug, Deserialize)]

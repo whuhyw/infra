@@ -443,7 +443,7 @@ mod tests {
     #[tokio::test]
     async fn future_usage_date_is_rejected() {
         let (app, _) = test_app().await;
-        let future = (Utc::now().date_naive() + chrono::Duration::days(1)).to_string();
+        let future = (today() + chrono::Duration::days(1)).to_string();
         let response = app
             .oneshot(
                 Request::builder()

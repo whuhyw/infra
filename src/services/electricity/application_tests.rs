@@ -541,3 +541,93 @@ async fn manual_backfill_retry_does_not_clear_collection_wait_and_restart_clears
         Some(today())
     );
 }
+
+#[tokio::test]
+async fn failed_backfill_completes_through_http_when_whu_reports_no_more_history() {
+    use axum::{
+        Json, Router,
+        body::{Body, to_bytes},
+        http::Request,
+        routing::get,
+    };
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let upstream = Router::new()
+        .route("/v3/XINTFLg/SpecialSignIn", get(|| async {
+            Json(json!({"Code": 0, "Data": {"Result": 0, "access_Jwt": "header.eyJleHAiOjQxMDI0NDQ4MDB9.sig"}}))
+        }))
+        .route("/v3/XINTF/GetMeterDayValue", get(|| async {
+            Json(json!({"Code": 0, "Data": {"Result": 1, "Code": "200", "Mess": "暂无该表具的日用量信息", "DayValues": null}}))
+        }))
+        .route("/v3/XINTF/GetReserve", get(|| async {
+            Json(json!({"Code": 0, "Data": {"remainPower": "12.5", "ZVlaue": "100"}}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut state, _) = setup().await;
+    state.whu = Arc::new(
+        crate::WhuApi::new(WhuApiOptions {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..WhuApiOptions::default()
+        })
+        .unwrap(),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    subscribe_at(&state, "001", today()).await;
+    state.store.fail_backfill("001").await.unwrap();
+    let app = api::router(state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/rooms/001/backfill")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let initial: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(initial["status"], "failed");
+
+    let (stop, receive) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(scheduler::run(state, receive));
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/rooms/001/backfill")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            if status["status"] == "completed" {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+    server.abort();
+    assert_eq!(completed.unwrap()["error"], serde_json::Value::Null);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/rooms/001/balance")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let balance: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(balance["balance"], 12.5);
+}
